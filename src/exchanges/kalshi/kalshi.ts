@@ -61,18 +61,24 @@ function createAuth(privateKeyPem: string): KalshiAuth {
   };
 }
 
+/** Parse a Kalshi fixed-point string (`*_dollars` price or `*_fp` count) */
+function parseFixedPoint(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number.parseFloat(value);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
 interface RawMarket {
   ticker?: string;
   title?: string;
   subtitle?: string;
   rules_primary?: string;
-  yes_ask?: number;
-  yes_bid?: number;
-  no_ask?: number;
-  no_bid?: number;
-  last_price?: number;
-  volume?: number;
-  open_interest?: number;
+  yes_ask_dollars?: string;
+  yes_bid_dollars?: string;
+  last_price_dollars?: string;
+  volume_fp?: string;
+  open_interest_fp?: string;
+  price_ranges?: Array<{ start: string; end: string; step: string }>;
   close_time?: string;
   expiration_time?: string;
   status?: string;
@@ -87,23 +93,24 @@ interface RawOrder {
   ticker?: string;
   action?: string;
   side?: string;
+  outcome_side?: string;
   status?: string;
-  yes_price?: number;
-  no_price?: number;
-  count?: number;
-  remaining_count?: number;
-  filled_count?: number;
+  yes_price_dollars?: string;
+  no_price_dollars?: string;
+  initial_count_fp?: string;
+  remaining_count_fp?: string;
+  fill_count_fp?: string;
   created_time?: string;
-  updated_time?: string;
+  last_update_time?: string;
   [key: string]: unknown;
 }
 
 interface RawPosition {
   ticker?: string;
-  position?: number;
-  market_exposure?: number;
-  realized_pnl?: number;
-  total_traded?: number;
+  position_fp?: string;
+  market_exposure_dollars?: string;
+  realized_pnl_dollars?: string;
+  total_traded_dollars?: string;
   [key: string]: unknown;
 }
 
@@ -154,7 +161,8 @@ export class Kalshi extends Exchange {
 
     if (this.isAuthenticated() && this.auth && this.apiKeyId) {
       const timestampMs = Date.now();
-      const signature = this.auth.sign(timestampMs, method, path);
+      // Kalshi signs the full request path including the /trade-api/v2 prefix
+      const signature = this.auth.sign(timestampMs, method, new URL(url).pathname);
 
       headers['KALSHI-ACCESS-KEY'] = this.apiKeyId;
       headers['KALSHI-ACCESS-SIGNATURE'] = signature;
@@ -201,17 +209,19 @@ export class Kalshi extends Exchange {
     const question = data.title ?? '';
     const outcomes = ['Yes', 'No'];
 
-    // Kalshi prices are in cents (1-99), convert to decimal (0.01-0.99)
-    const yesPrice = (data.yes_ask ?? data.yes_bid ?? data.last_price ?? 50) / 100;
-    const noPrice = 1 - yesPrice;
+    // Kalshi prices are fixed-point dollar strings; 0 and 1 mean there is no quote
+    const yesPrice = [data.yes_ask_dollars, data.yes_bid_dollars, data.last_price_dollars]
+      .map(parseFixedPoint)
+      .find((price): price is number => price !== undefined && price > 0 && price < 1);
 
-    const prices: Record<string, number> = {
-      Yes: yesPrice,
-      No: noPrice,
-    };
+    const prices: Record<string, number> = {};
+    if (yesPrice !== undefined) {
+      prices.Yes = yesPrice;
+      prices.No = 1 - yesPrice;
+    }
 
-    const volume = data.volume ?? 0;
-    const liquidity = data.open_interest ?? 0;
+    const volume = parseFixedPoint(data.volume_fp) ?? 0;
+    const liquidity = parseFixedPoint(data.open_interest_fp) ?? 0;
 
     let closeTime: Date | undefined;
     const closeTimeStr = data.close_time ?? data.expiration_time;
@@ -222,14 +232,16 @@ export class Kalshi extends Exchange {
 
     const description = data.subtitle ?? data.rules_primary ?? '';
 
-    // Kalshi uses 0.01 tick size (1 cent)
-    const tickSize = 0.01;
+    // Valid prices follow the market's price_ranges grid; use its finest step
+    const steps = (data.price_ranges ?? [])
+      .map((range) => parseFixedPoint(range.step))
+      .filter((step): step is number => step !== undefined && step > 0);
+    const tickSize = steps.length > 0 ? Math.min(...steps) : 0.01;
 
-    const status = data.status ?? '';
+    const status = (data.status ?? '').toLowerCase();
+    // Unresolved markets report an empty result string
     const closed =
-      status.toLowerCase() === 'closed' ||
-      status.toLowerCase() === 'settled' ||
-      data.result != null;
+      status === 'closed' || status === 'determined' || status === 'finalized' || !!data.result;
 
     return {
       id: ticker,
@@ -258,7 +270,7 @@ export class Kalshi extends Exchange {
     const action = (data.action ?? 'buy').toLowerCase();
     const side = action === 'buy' ? OrderSide.BUY : OrderSide.SELL;
 
-    const outcomeSide = (data.side ?? 'yes').toLowerCase();
+    const outcomeSide = (data.side ?? data.outcome_side ?? 'yes').toLowerCase();
     const outcome = outcomeSide === 'yes' ? 'Yes' : 'No';
 
     const statusStr = (data.status ?? 'resting').toLowerCase();
@@ -284,12 +296,11 @@ export class Kalshi extends Exchange {
         status = OrderStatus.OPEN;
     }
 
-    // Price in cents, convert to decimal
-    const priceCents = data.yes_price ?? data.no_price ?? 0;
-    const price = priceCents / 100;
+    const price =
+      parseFixedPoint(outcome === 'Yes' ? data.yes_price_dollars : data.no_price_dollars) ?? 0;
 
-    const size = data.count ?? data.remaining_count ?? 0;
-    const filled = data.filled_count ?? 0;
+    const size = parseFixedPoint(data.initial_count_fp) ?? 0;
+    const filled = parseFixedPoint(data.fill_count_fp) ?? 0;
 
     let createdAt = new Date();
     if (data.created_time) {
@@ -298,8 +309,8 @@ export class Kalshi extends Exchange {
     }
 
     let updatedAt: Date | undefined;
-    if (data.updated_time) {
-      updatedAt = this.parseDateTime(data.updated_time);
+    if (data.last_update_time) {
+      updatedAt = this.parseDateTime(data.last_update_time);
     }
 
     return {
@@ -320,7 +331,7 @@ export class Kalshi extends Exchange {
     const marketId = data.ticker ?? '';
 
     // Kalshi position: positive = Yes, negative = No
-    const positionValue = data.position ?? 0;
+    const positionValue = parseFixedPoint(data.position_fp) ?? 0;
     const outcome = positionValue >= 0 ? 'Yes' : 'No';
     const size = Math.abs(positionValue);
 
@@ -386,10 +397,11 @@ export class Kalshi extends Exchange {
     this.ensureAuth();
 
     return this.withRetry(async () => {
+      // Levels are [price_dollars, count_fp] string pairs
       interface OrderbookResponse {
-        orderbook: {
-          yes?: Array<[number, number]>;
-          no?: Array<[number, number]>;
+        orderbook_fp: {
+          yes_dollars: Array<[string, string]>;
+          no_dollars: Array<[string, string]>;
         };
       }
 
@@ -399,19 +411,13 @@ export class Kalshi extends Exchange {
       const asks: PriceLevel[] = [];
 
       // Yes side becomes bids
-      if (response.orderbook.yes) {
-        for (const [priceCents, size] of response.orderbook.yes) {
-          const price = priceCents / 100;
-          bids.push([price, size]);
-        }
+      for (const [priceDollars, count] of response.orderbook_fp.yes_dollars) {
+        bids.push([Number.parseFloat(priceDollars), Number.parseFloat(count)]);
       }
 
       // No side becomes asks (inverted)
-      if (response.orderbook.no) {
-        for (const [priceCents, size] of response.orderbook.no) {
-          const price = 1 - priceCents / 100;
-          asks.push([price, size]);
-        }
+      for (const [priceDollars, count] of response.orderbook_fp.no_dollars) {
+        asks.push([1 - Number.parseFloat(priceDollars), Number.parseFloat(count)]);
       }
 
       // Sort: bids descending, asks ascending
@@ -441,47 +447,64 @@ export class Kalshi extends Exchange {
     }
 
     return this.withRetry(async () => {
-      const action = params.side === OrderSide.BUY ? 'buy' : 'sell';
-      const side = outcome;
-
-      // Price in cents
-      const priceCents = Math.round(params.price * 100);
+      // V2 orders are quoted on the YES book: buying NO is selling YES at (1 - price)
+      const isYes = outcome === 'yes';
+      const isBuy = params.side === OrderSide.BUY;
+      const yesPrice = isYes ? params.price : 1 - params.price;
+      const count = Math.floor(params.size);
 
       interface CreateOrderRequest {
         ticker: string;
-        action: string;
-        side: string;
-        type: string;
-        count: number;
-        yes_price?: number;
-        no_price?: number;
+        side: 'bid' | 'ask';
+        count: string;
+        price: string;
+        time_in_force: string;
+        self_trade_prevention_type: string;
       }
 
       const body: CreateOrderRequest = {
         ticker: params.marketId,
-        action,
-        side,
-        type: 'limit',
-        count: Math.floor(params.size),
+        side: isBuy === isYes ? 'bid' : 'ask',
+        count: count.toFixed(2),
+        price: yesPrice.toFixed(4),
+        time_in_force: 'good_till_canceled',
+        self_trade_prevention_type: 'taker_at_cross',
       };
 
-      if (outcome === 'yes') {
-        body.yes_price = priceCents;
-      } else {
-        body.no_price = priceCents;
-      }
-
       interface CreateOrderResponse {
-        order: RawOrder;
+        order_id: string;
+        fill_count: string;
+        remaining_count: string;
+        ts_ms: number;
       }
 
       const response = await this.request<CreateOrderResponse>(
         'POST',
-        '/portfolio/orders',
+        '/portfolio/events/orders',
         body as unknown as Record<string, unknown>
       );
 
-      return this.parseOrder(response.order);
+      const filled = Number.parseFloat(response.fill_count);
+      const remaining = Number.parseFloat(response.remaining_count);
+
+      let status: OrderStatus;
+      if (remaining > 0) {
+        status = filled > 0 ? OrderStatus.PARTIALLY_FILLED : OrderStatus.OPEN;
+      } else {
+        status = filled > 0 ? OrderStatus.FILLED : OrderStatus.CANCELLED;
+      }
+
+      return {
+        id: response.order_id,
+        marketId: params.marketId,
+        outcome: isYes ? 'Yes' : 'No',
+        side: params.side,
+        price: params.price,
+        size: count,
+        filled,
+        status,
+        createdAt: new Date(response.ts_ms),
+      };
     });
   }
 
@@ -489,16 +512,25 @@ export class Kalshi extends Exchange {
     this.ensureAuth();
 
     return this.withRetry(async () => {
-      interface CancelOrderResponse {
+      interface OrderResponse {
         order: RawOrder;
       }
 
-      const response = await this.request<CancelOrderResponse>(
+      interface CancelOrderResponse {
+        order_id: string;
+        reduced_by: string;
+      }
+
+      // V2 cancel returns no order object, so read the order first
+      const { order } = await this.request<OrderResponse>('GET', `/portfolio/orders/${orderId}`);
+
+      // market_ticker auto-routes the cancel to the order's exchange shard
+      await this.request<CancelOrderResponse>(
         'DELETE',
-        `/portfolio/orders/${orderId}`
+        `/portfolio/events/orders/${orderId}?market_ticker=${order.ticker ?? ''}`
       );
 
-      return this.parseOrder(response.order);
+      return { ...this.parseOrder(order), status: OrderStatus.CANCELLED };
     });
   }
 
